@@ -556,25 +556,26 @@ pub(crate) struct Dispatched {
 
 /// Our copies of a frame's depth and motion vectors. Whoever names them in
 /// a list holds a share until the list has run.
-struct InputCopies {
-    depth: ID3D12Resource,
-    vectors: ID3D12Resource,
+pub(crate) struct InputCopies {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
     made_for: [(u64, u32, i32); 2],
 }
 
 /// A frame's inputs, from its dispatch to its present.
-struct Inputs {
-    copies: Arc<InputCopies>,
-    render: [u32; 2],
+#[derive(Clone)]
+pub(crate) struct Inputs {
+    pub(crate) copies: Arc<InputCopies>,
+    pub(crate) render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
-    vectors_size: [u32; 2],
-    vectors_scale: [f32; 2],
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
     jitter: [f32; 2],
-    reset: bool,
+    pub(crate) reset: bool,
     planes: [f32; 2],
     fov: f32,
-    depth_inverted: bool,
+    pub(crate) depth_inverted: bool,
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
@@ -596,15 +597,18 @@ struct CopySets {
 static COPIES: Mutex<CopySets> = Mutex::new(CopySets { sets: Vec::new(), next: 0 });
 
 /// Streamline may read the tagged textures on its own queue after Present.
-/// Keep them out of the copy pool until its input-completion fence passes.
+/// Keep them and any excluded HUD/UI buffers out of reuse until its
+/// input-completion fence passes.
 struct TaggedInputs {
     _copies: Arc<InputCopies>,
+    _hudless: Option<(ID3D12Resource, u32)>,
+    _ui_color: Option<(ID3D12Resource, u32)>,
     completion: Option<crate::skodar::InputCompletion>,
     present: u64,
 }
 
 struct SkodarInputs {
-    pending: Option<Arc<InputCopies>>,
+    pending: Option<(Arc<InputCopies>, Option<(ID3D12Resource, u32)>, Option<(ID3D12Resource, u32)>)>,
     tagged: Vec<TaggedInputs>,
     present: u64,
 }
@@ -622,6 +626,19 @@ static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
 static SUBMITTED: Mutex<Option<Inputs>> = Mutex::new(None);
+
+/// Takes the most recently submitted upscaler inputs for standalone DLSS 5
+/// when frame generation is off.
+pub(crate) fn take_submitted_inputs() -> Option<Inputs> {
+    held(&SUBMITTED).take()
+}
+
+/// Peeks at the most recently submitted upscaler inputs without consuming them,
+/// so DLSS 5 and Streamline/Skodar frame generation can share the same frame's
+/// depth and motion vectors.
+pub(crate) fn peek_submitted_inputs() -> Option<Inputs> {
+    held(&SUBMITTED).clone()
+}
 
 // Since the last report.
 /// By generator ([`Generator::index`]).
@@ -729,9 +746,10 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
+    // Streamline's frame generation (`crate::slfg` / `crate::skodar`) and DLSS 5
+    // (`crate::dlssnr`) share the same captured depth and motion vectors.
     let streamline = crate::slfg::live() || (skodar_asked() && crate::skodar::ready());
-    if generated_each() == 0 && !(streamline && asked() != 0) {
+    if generated_each() == 0 && !(streamline && asked() != 0) && !crate::dlssnr::active() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1765,21 +1783,16 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
+    hudless: Option<ID3D12Resource>,
 ) -> bool {
-    // The frame's colour without the interface: this present's texture joins the
-    // ring of textures the title presents, and the first copy submitted for it
-    // since its last present, if any, is it (`crate::hudless`). Consumed
-    // here whether or not this frame is generated: a copy of an earlier
-    // frame's composite is never taken for a later one's.
-    let hudless = crate::hudless::presented(&shown.texture);
     // The rectangles the hero composite's scissor left unwritten (a
     // cinematic's bars), for the frames generated from it.
     let bars = crate::hudless::take_bars(shown.texture.as_raw() as usize, size);
     let target = wanted();
     // Skodar: Streamline's swap chain makes, shows and paces the frames at
-    // the caller's own present.
+    // the caller's own present (`skodar_before_present` tags inputs after any DLSS 5 pass).
     if target.0 == Generator::Skodar {
-        return present_skodar(window, plain, target.1);
+        return false;
     }
     if target.1 == 0 && generated_each() == 0 {
         // Off, and nothing of ours is left.
@@ -1906,6 +1919,7 @@ pub(crate) fn present(
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() { hudless } else { None };
+    let mut nr_keep_alive: Option<Box<dyn std::any::Any + Send>> = None;
     let ran = p.run(host, |list| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -1962,6 +1976,42 @@ pub(crate) fn present(
                 for b in &mut pre_barriers[..pre_len] {
                     b.assume_init_drop();
                 }
+                // Optional DLSS 5 Neural Rendering pass: runs once per real frame on
+                // the pre-HUD SDR picture BEFORE frame generation, so both real and
+                // interpolated frames inherit neural lighting/detail with crisp HUD.
+                let mut nr_hudless: Option<ID3D12Resource> = None;
+                if crate::dlssnr::active() {
+                    let guides = crate::dlssnr::Guides {
+                        depth: &inputs.copies.depth,
+                        vectors: &inputs.copies.vectors,
+                        render: inputs.render,
+                        vectors_size: inputs.vectors_size,
+                        vectors_scale: inputs.vectors_scale,
+                        depth_inverted: inputs.depth_inverted,
+                        reset,
+                    };
+                    let (bare_in, with_hud_in) = match &hudless {
+                        Some(h) => (h, Some(&pictures.kept)),
+                        None => (&pictures.kept, None),
+                    };
+                    if let Some(applied) = crate::dlssnr::apply(host, list, size, format, bare_in, with_hud_in, Some(&guides)) {
+                        let enhanced_kept = applied.with_hud.as_ref().unwrap_or(&applied.bare);
+                        list.ResourceBarrier(&[
+                            transition(enhanced_kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST),
+                        ]);
+                        list.CopyResource(&pictures.kept, enhanced_kept);
+                        list.ResourceBarrier(&[
+                            transition(enhanced_kept, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                            transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                        ]);
+                        if hudless.is_some() {
+                            nr_hudless = Some(applied.bare);
+                        }
+                        nr_keep_alive = Some(applied.keep_alive);
+                    }
+                }
+                let fg_hudless = nr_hudless.as_ref().or(hudless.as_ref());
                 match &feature.of {
                     Of::Ngx(ngx) => {
                         static NGX_FRAME_ID: AtomicU64 = AtomicU64::new(1);
@@ -1976,7 +2026,7 @@ pub(crate) fn present(
                             reset,
                             count: each,
                             frame_id,
-                            hudless: hudless_fit(hudless.as_ref(), &pictures.kept),
+                            hudless: hudless_fit(fg_hudless, &pictures.kept),
                         };
                         for index in 1..=each {
                             let result = evaluate(list, &evaluation, index);
@@ -1992,7 +2042,7 @@ pub(crate) fn present(
                         // given: it is given that picture, and the interface is
                         // put back over its frame, unmoved ([`crate::mvfg::interface`]).
                         let bare = crate::mvfg::interface_ready()
-                            .then(|| hudless_fit(hudless.as_ref(), &pictures.kept))
+                            .then(|| hudless_fit(fg_hudless, &pictures.kept))
                             .flatten()
                             .filter(|_| context.library() == crate::ffx::Library::Ditto);
                         let [right, up, forward, position] = view.axes();
@@ -2015,7 +2065,7 @@ pub(crate) fn present(
                             up,
                             right,
                             forward,
-                            hudless: hudless.as_ref(),
+                            hudless: fg_hudless,
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2033,7 +2083,7 @@ pub(crate) fn present(
                         // interface too, and what differs is put back over
                         // its frames, unmoved ([`crate::mvfg::interface`]).
                         let bare = crate::mvfg::interface_ready()
-                            .then(|| hudless_fit(hudless.as_ref(), &pictures.kept))
+                            .then(|| hudless_fit(fg_hudless, &pictures.kept))
                             .flatten();
                         let frame = crate::mvfg::Frame {
                             depth: &inputs.copies.depth,
@@ -2117,7 +2167,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), nr_keep_alive)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2171,19 +2221,27 @@ pub(crate) fn present(
     true
 }
 
-/// [`present`] with Skodar: the frame's depth and motion vectors are tagged
-/// and Streamline's swap chain makes and paces the generated frames at the
-/// host's own present; ours shows nothing. Always false: the caller
-/// presents, through Streamline's proxy. (The larp-framegen build's.)
-fn present_skodar(window: [u32; 2], plain: bool, wanted: u32) -> bool {
+/// [`present`] with Skodar: called right before `Present` (after any DLSS 5
+/// pass) so depth, motion vectors, and HUD exclusion are tagged cleanly on
+/// Streamline's swap chain.
+pub(crate) fn skodar_before_present(
+    window: [u32; 2],
+    plain: bool,
+    hudless: Option<(ID3D12Resource, u32)>,
+    ui_color: Option<(ID3D12Resource, u32)>,
+) {
+    let target = wanted();
+    if target.0 != Generator::Skodar {
+        return;
+    }
     let _zone = larp_tracy::zone!("frame generation: Skodar present");
     TITLE_FRAMES.fetch_add(1, Relaxed);
     let inputs = held(&SUBMITTED).take();
-    let count = if plain { 0 } else { wanted };
+    let count = if plain { 0 } else { target.1 };
     if count > 0 && inputs.is_none() {
         NO_INPUTS.fetch_add(1, Relaxed);
     }
-    if plain && wanted > 0 {
+    if plain && target.1 > 0 {
         STEPPED_ASIDE.fetch_add(1, Relaxed);
     }
     if inputs.as_ref().is_some_and(|i| i.reset) {
@@ -2208,9 +2266,11 @@ fn present_skodar(window: [u32; 2], plain: bool, wanted: u32) -> bool {
         window,
         crate::host::swap_chain_buffer_count(),
         count,
+        hudless.clone(),
+        ui_color.clone(),
     );
     if on && let Some(inputs) = inputs.as_ref() {
-        held(&SKODAR_INPUTS).pending = Some(inputs.copies.clone());
+        held(&SKODAR_INPUTS).pending = Some((inputs.copies.clone(), hudless, ui_color));
     }
     let each = if on { count.min(crate::skodar::generating()) } else { 0 };
     let index = Generator::Skodar.index();
@@ -2222,7 +2282,6 @@ fn present_skodar(window: [u32; 2], plain: bool, wanted: u32) -> bool {
     if before != each {
         tracing::info!(generated_each = each, streamline_on = on, "Skodar frame generation: {each} generated to each frame of the title");
     }
-    false
 }
 
 /// Record Streamline's input-completion token for exactly the textures
@@ -2239,8 +2298,14 @@ pub(crate) fn skodar_presented(swap_chain: &IDXGISwapChain3, success: bool) {
     let mut inputs = held(&SKODAR_INPUTS);
     inputs.present += 1;
     let present = inputs.present;
-    if let Some(copies) = inputs.pending.take() {
-        inputs.tagged.push(TaggedInputs { _copies: copies, completion, present });
+    if let Some((copies, hudless, ui_color)) = inputs.pending.take() {
+        inputs.tagged.push(TaggedInputs {
+            _copies: copies,
+            _hudless: hudless,
+            _ui_color: ui_color,
+            completion,
+            present,
+        });
     }
     inputs.tagged.retain(|i| match &i.completion {
         Some(completion) => !completion.finished(),
@@ -2297,6 +2362,7 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    crate::dlssnr::before_resize();
 }
 
 /// Whether the steps between shown pictures start when the card has made

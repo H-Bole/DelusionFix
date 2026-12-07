@@ -634,7 +634,15 @@ fn constants(f: &Frame) -> abi::Constants {
 /// options for `count` frames generated to it (0 off), given when they
 /// change. `number` is the frame's number in Reflex's markers. True if
 /// frames are generated to it.
-pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffers: u32, count: u32) -> bool {
+pub(crate) fn present(
+    number: u64,
+    frame: Option<&Frame>,
+    size: [u32; 2],
+    buffers: u32,
+    count: u32,
+    hudless: Option<(ID3D12Resource, u32)>,
+    ui_color: Option<(ID3D12Resource, u32)>,
+) -> bool {
     if !ready() {
         return false;
     }
@@ -645,6 +653,8 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT);
     let mut given = given();
+    let has_hudless = hudless.is_some();
+    let has_ui = ui_color.is_some();
     let tagged = match frame {
         Some(f) if count > 0 => {
             let constants = constants(f);
@@ -653,12 +663,24 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
             if code != abi::RESULT_OK {
                 once!(warn, "Streamline frame generation: slSetConstants: {} ({code})", abi::result_name(code));
             }
-            let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
-            let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
-            let tags = [
-                abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
-                abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            let mut resources = vec![
+                (abi::Resource::texture(f.depth.as_raw(), INPUT_STATE), abi::BUFFER_DEPTH, f.render),
+                (abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE), abi::BUFFER_MOTION_VECTORS, f.vectors_size),
             ];
+            if let Some((ref h, h_state)) = hudless {
+                resources.push((abi::Resource::texture(h.as_raw(), h_state), abi::BUFFER_HUDLESS_COLOR, size));
+            }
+            if let Some((ref u, u_state)) = ui_color {
+                resources.push((
+                    abi::Resource::texture(u.as_raw(), u_state),
+                    abi::BUFFER_UI_COLOR_AND_ALPHA,
+                    size,
+                ));
+            }
+            let tags: Vec<abi::ResourceTag> = resources
+                .iter_mut()
+                .map(|(r, kind, ext)| abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*ext)))
+                .collect();
             // SAFETY: tags of live textures in the state they are in at the
             // present, which follows the lists that wrote them on the queue.
             let tagged = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -670,21 +692,28 @@ pub(crate) fn present(number: u64, frame: Option<&Frame>, size: [u32; 2], buffer
                 render = ?f.render,
                 motion_vectors = ?f.vectors_size,
                 picture = ?size,
+                hudless = has_hudless,
+                ui_color = has_ui,
                 near = constants.camera_near,
                 far = constants.camera_far,
                 fov = constants.camera_fov,
                 depth_inverted = f.depth_inverted,
                 jitter = ?constants.jitter_offset,
                 mvec_scale = ?constants.mvec_scale,
-                "Streamline frame generation: the first frame with depth and motion vectors tagged"
+                "Streamline frame generation: the first frame with depth, motion vectors, and UI exclusion tagged"
             );
             code == abi::RESULT_OK && tagged == abi::RESULT_OK
         }
         _ => {
             if given.on {
                 // What was tagged may no longer hold what it did.
-                let tags = [abi::BUFFER_DEPTH, abi::BUFFER_MOTION_VECTORS]
-                    .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
+                let tags = [
+                    abi::BUFFER_DEPTH,
+                    abi::BUFFER_MOTION_VECTORS,
+                    abi::BUFFER_HUDLESS_COLOR,
+                    abi::BUFFER_UI_COLOR_AND_ALPHA,
+                ]
+                .map(|kind| abi::ResourceTag::new(std::ptr::null_mut(), kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
                 // SAFETY: null tags.
                 unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
             }
