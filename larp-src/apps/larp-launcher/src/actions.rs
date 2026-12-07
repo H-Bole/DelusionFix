@@ -1450,6 +1450,11 @@ pub fn build_larp_command(params: &LaunchParams<'_>) -> Command {
     }
     if let Some(dlss_nr) = params.dlss_nr_dir {
         cmd.env("LARP_DLSS_NR_PATH", dlss_nr);
+    } else if let Some(dlss) = params.dlss_dir {
+        let nr = dlss.join("nvngx_dlssnr.dll");
+        if nr.is_file() {
+            cmd.env("LARP_DLSS_NR_PATH", nr);
+        }
     }
     if let Some(bindings) = params.bindings_ini {
         cmd.env("LARP_MNK_BINDINGS", bindings);
