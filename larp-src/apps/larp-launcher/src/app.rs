@@ -97,6 +97,7 @@ pub struct LauncherApp {
     log_tail: Option<String>,
 
     opt_search: String,
+    display_search: String,
     custom_env_key: String,
     custom_env_val: String,
 
@@ -174,6 +175,7 @@ impl LauncherApp {
             zip_result: None,
             log_tail,
             opt_search: String::new(),
+            display_search: String::new(),
             custom_env_key: String::new(),
             custom_env_val: String::new(),
             next_toast_id: 1,
@@ -2923,14 +2925,27 @@ impl LauncherApp {
             self.clear_categories(OptionCategory::DISPLAY_EXPERIENCE, false);
         }
 
+        ui.add_space(SPACE_SM);
+        draw_search_bar(
+            ui,
+            pal,
+            "display_opt_search",
+            &mut self.display_search,
+            i18n::text("launcher.opt.search_hint"),
+        );
+
+        let query = self.display_search.trim().to_ascii_lowercase();
+        let mut any_rendered = false;
+
         for &cat in OptionCategory::DISPLAY_EXPERIENCE {
             let items: Vec<&OptionSpec> = options::OPTIONS
                 .iter()
-                .filter(|opt| opt.category == cat)
+                .filter(|opt| opt.category == cat && option_matches(opt, &query))
                 .collect();
             if items.is_empty() {
                 continue;
             }
+            any_rendered = true;
             ui.add_space(SPACE_MD);
             ui_kit::full_card(ui, pal, pal.border_subtle, |ui| {
                 ui.label(
@@ -2947,6 +2962,17 @@ impl LauncherApp {
                     }
                     self.draw_option_row(ui, pal, opt);
                 }
+            });
+        }
+
+        if !any_rendered {
+            ui.add_space(SPACE_MD);
+            ui_kit::full_card(ui, pal, pal.border_subtle, |ui| {
+                ui.label(
+                    RichText::new(i18n::text("launcher.opt.no_matches"))
+                        .size(13.0)
+                        .color(pal.text_muted),
+                );
             });
         }
     }
@@ -2967,32 +2993,24 @@ impl LauncherApp {
         }
 
         ui.add_space(SPACE_SM);
-        ui_kit::full_card(ui, pal, pal.border_subtle, |ui| {
-            ui.horizontal(|ui| {
-                let edit = egui::TextEdit::singleline(&mut self.opt_search)
-                    .hint_text(i18n::text("launcher.opt.search_hint"))
-                    .desired_width((ui.available_width() - 96.0).max(180.0));
-                ui.add(edit);
-                if !self.opt_search.is_empty()
-                    && ui_kit::secondary_button(
-                        ui,
-                        pal,
-                        Icon::Close,
-                        i18n::text("launcher.clear_field"),
-                        true,
-                    )
-                    .clicked()
-                {
-                    self.opt_search.clear();
-                }
-            });
-        });
+        draw_search_bar(
+            ui,
+            pal,
+            "adv_opt_search",
+            &mut self.opt_search,
+            i18n::text("launcher.opt.search_hint"),
+        );
 
         let query = self.opt_search.trim().to_ascii_lowercase();
         let force_open = !query.is_empty();
+        let groups = if query.is_empty() {
+            OptionCategory::ADVANCED_GROUPS
+        } else {
+            OptionCategory::SEARCH_GROUPS
+        };
         let mut any_rendered = false;
 
-        for &cat in OptionCategory::ADVANCED_GROUPS {
+        for &cat in groups {
             let matching: Vec<&OptionSpec> = options::OPTIONS
                 .iter()
                 .filter(|opt| opt.category == cat && option_matches(opt, &query))
@@ -3037,6 +3055,8 @@ impl LauncherApp {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let show_custom = query.is_empty()
+            || !any_rendered
+            || query.starts_with("larp")
             || i18n::text("launcher.adv.custom.title")
                 .to_ascii_lowercase()
                 .contains(&query)
@@ -3222,23 +3242,28 @@ impl LauncherApp {
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 egui::TextEdit::singleline(&mut self.custom_env_key)
+                    .id(Id::new("custom_env_key"))
                     .hint_text(i18n::text("launcher.opt.custom.key_hint"))
                     .desired_width(180.0),
             );
-            ui.add(
+            let val_resp = ui.add(
                 egui::TextEdit::singleline(&mut self.custom_env_val)
+                    .id(Id::new("custom_env_val"))
                     .hint_text(i18n::text("launcher.opt.custom.val_hint"))
                     .desired_width(180.0),
             );
-            if ui_kit::action_button(
-                ui,
-                pal,
-                Icon::Sliders,
-                i18n::text("launcher.opt.custom.add_btn"),
-                pal.accent_cyan,
-                true,
-            )
-            .clicked()
+            let submitted = (val_resp.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                || ui_kit::action_button(
+                    ui,
+                    pal,
+                    Icon::Sliders,
+                    i18n::text("launcher.opt.custom.add_btn"),
+                    pal.accent_cyan,
+                    true,
+                )
+                .clicked();
+            if submitted
             {
                 let key = self.custom_env_key.trim().to_ascii_uppercase();
                 let val = self.custom_env_val.trim().to_owned();
@@ -3796,13 +3821,75 @@ fn is_preset_fps(raw: &str, refresh_hz: Option<u32>) -> bool {
         || refresh_hz.is_some_and(|hz| raw.trim() == hz.to_string())
 }
 
+fn draw_search_bar(
+    ui: &mut egui::Ui,
+    pal: &Palette,
+    id_salt: &str,
+    text: &mut String,
+    hint: &str,
+) {
+    ui_kit::full_card(ui, pal, pal.border_subtle, |ui| {
+        ui.horizontal(|ui| {
+            let edit = egui::TextEdit::singleline(text)
+                .id(Id::new(id_salt))
+                .hint_text(hint)
+                .desired_width((ui.available_width() - 96.0).max(180.0));
+            ui.add(edit);
+            if !text.is_empty()
+                && ui_kit::secondary_button(
+                    ui,
+                    pal,
+                    Icon::Close,
+                    i18n::text("launcher.clear_field"),
+                    true,
+                )
+                .clicked()
+            {
+                text.clear();
+            }
+        });
+    });
+}
+
+fn normalize_search_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|ch| !ch.is_whitespace() && *ch != '_' && *ch != '-')
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
 fn option_matches(opt: &OptionSpec, query: &str) -> bool {
     if query.is_empty() {
         return true;
     }
+    let norm_query = normalize_search_text(query);
+    let label = i18n::text(opt.label_key);
+    let desc = i18n::text(opt.desc_key);
     opt.env_key.to_ascii_lowercase().contains(query)
-        || i18n::text(opt.label_key).to_ascii_lowercase().contains(query)
-        || i18n::text(opt.desc_key).to_ascii_lowercase().contains(query)
+        || label.to_ascii_lowercase().contains(query)
+        || desc.to_ascii_lowercase().contains(query)
+        || (!norm_query.is_empty()
+            && (normalize_search_text(opt.env_key).contains(&norm_query)
+                || normalize_search_text(label).contains(&norm_query)
+                || normalize_search_text(desc).contains(&norm_query)))
+}
+
+#[cfg(test)]
+mod search_tests {
+    use super::*;
+
+    #[test]
+    fn search_matches_spaces_underscores_and_localized_text() {
+        let kept_sweep = options::find_option("LARP_KEPT_SWEEP").expect("LARP_KEPT_SWEEP");
+        assert!(option_matches(kept_sweep, "kept sweep"));
+        assert!(option_matches(kept_sweep, "kept_sweep"));
+        assert!(option_matches(kept_sweep, "larp_kept"));
+
+        let trim = options::find_option("LARP_MEM_TRIM_PCT").expect("LARP_MEM_TRIM_PCT");
+        assert!(option_matches(trim, "mem trim"));
+        assert!(option_matches(trim, "trim_pct"));
+    }
 }
 
 fn format_download_label(msg_key: &str, prog: DownloadProgress) -> String {

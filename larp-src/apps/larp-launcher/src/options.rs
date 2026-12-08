@@ -17,6 +17,17 @@ pub enum OptionCategory {
 }
 
 impl OptionCategory {
+    pub const SEARCH_GROUPS: &[Self] = &[
+        Self::PerfMemoryPool,
+        Self::PerfExperimental,
+        Self::FrameGenCompat,
+        Self::Diagnostics,
+        Self::DisplayHdr,
+        Self::Cutscenes,
+        Self::InputController,
+        Self::Mods,
+    ];
+
     #[cfg(test)]
     pub const ALL: &[Self] = &[
         Self::PerfCore,
@@ -130,10 +141,25 @@ const CHOICE_DEFAULT_OFF: &[ChoiceItem] = &[
 
 const CHOICE_KEPT_MIPS: &[ChoiceItem] = &[
     c_i18n("", "launcher.opt.val.default"),
+    c_lit("128", "128 MiB"),
     c_lit("256", "256 MiB"),
     c_lit("512", "512 MiB"),
     c_lit("768", "768 MiB"),
     c_lit("1024", "1024 MiB"),
+];
+
+const CHOICE_ALIAS_RESIDENCY: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_off"),
+    c_i18n("high", "launcher.opt.val.high"),
+];
+
+const CHOICE_MEM_TRIM_PCT: &[ChoiceItem] = &[
+    c_i18n("", "launcher.opt.val.default_100pct"),
+    c_lit("90", "90%"),
+    c_lit("93", "93%"),
+    c_lit("95", "95%"),
+    c_lit("98", "98%"),
+    c_i18n("0", "launcher.opt.val.never_0"),
 ];
 
 const CHOICE_KEEP_DRAWN: &[ChoiceItem] = &[
@@ -389,6 +415,34 @@ pub const OPTIONS: &[OptionSpec] = &[
         label_key: "launcher.opt.item.kept_mips_mb.label",
         desc_key: "launcher.opt.item.kept_mips_mb.desc",
         control: OptionControl::Choice(CHOICE_KEPT_MIPS),
+    },
+    OptionSpec {
+        env_key: "LARP_KEPT_SWEEP",
+        category: OptionCategory::PerfMemoryPool,
+        label_key: "launcher.opt.item.kept_sweep.label",
+        desc_key: "launcher.opt.item.kept_sweep.desc",
+        control: OptionControl::Choice(CHOICE_DEFAULT_OFF_TOGGLE),
+    },
+    OptionSpec {
+        env_key: "LARP_ALIAS_RESIDENCY",
+        category: OptionCategory::PerfMemoryPool,
+        label_key: "launcher.opt.item.alias_residency.label",
+        desc_key: "launcher.opt.item.alias_residency.desc",
+        control: OptionControl::Choice(CHOICE_ALIAS_RESIDENCY),
+    },
+    OptionSpec {
+        env_key: "LARP_MEM_TRIM_PCT",
+        category: OptionCategory::PerfMemoryPool,
+        label_key: "launcher.opt.item.mem_trim_pct.label",
+        desc_key: "launcher.opt.item.mem_trim_pct.desc",
+        control: OptionControl::Choice(CHOICE_MEM_TRIM_PCT),
+    },
+    OptionSpec {
+        env_key: "LARP_RESIDENCY_PRIORITY",
+        category: OptionCategory::PerfMemoryPool,
+        label_key: "launcher.opt.item.residency_priority.label",
+        desc_key: "launcher.opt.item.residency_priority.desc",
+        control: OptionControl::Choice(CHOICE_DEFAULT_OFF),
     },
     OptionSpec {
         env_key: "LARP_REFLEX_SLEEP",
