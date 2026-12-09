@@ -50,6 +50,26 @@ static TRIPPED: AtomicBool = AtomicBool::new(false);
 
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+static HAS_SESSION_RESOURCES: AtomicBool = AtomicBool::new(false);
+static ACTIVE_NR_SIZE: AtomicU64 = AtomicU64::new(0);
+
+fn pack_size(size: [u32; 2]) -> u64 {
+    (u64::from(size[0]) << 32) | u64::from(size[1])
+}
+
+fn unpack_active_size() -> Option<[u32; 2]> {
+    let v = ACTIVE_NR_SIZE.load(Ordering::Relaxed);
+    (v != 0).then_some([(v >> 32) as u32, v as u32])
+}
+
+fn is_legacy_310_8() -> bool {
+    PREPARED.get().and_then(|p| p.dll.as_ref()).is_some_and(|d| {
+        matches!(
+            d.build,
+            runtime::KnownBuild::Official310_8 | runtime::KnownBuild::OpenNr310_8
+        )
+    })
+}
 
 /// Called once at startup after `crate::dlss::prepare()`. Never downloads any
 /// binary, never calls `LoadLibraryExW`, and allocates no GPU resources until
@@ -241,7 +261,10 @@ pub fn status() -> String {
         String::new()
     };
     let pass_tag = if cfg.passes > 1 { " (2x)" } else { "" };
-    let extra = format!("{pass_tag}{split}{gpu}{delta}");
+    let size_tag = unpack_active_size()
+        .map(|[w, h]| format!(" {w}x{h}"))
+        .unwrap_or_default();
+    let extra = format!("{pass_tag}{size_tag}{split}{gpu}{delta}");
     larp_core::i18n::format(
         "status.dlssnr_active",
         &[
@@ -268,8 +291,11 @@ pub(crate) fn perf_line() -> Option<String> {
     let delta = timing::delta_pct()
         .map(|d| format!("  d={d:.2}%"))
         .unwrap_or_default();
+    let size_tag = unpack_active_size()
+        .map(|[w, h]| format!(" {w}x{h}"))
+        .unwrap_or_default();
     Some(format!(
-        "{}/{} {}%  {ms}{delta}",
+        "{}/{} {}%{size_tag}  {ms}{delta}",
         cfg.preset.short_name(),
         cfg.style.short_name(),
         pct
@@ -324,21 +350,22 @@ impl Drop for NrFeature {
 }
 
 struct Surfaces {
-    size: [u32; 2],
+    out_size: [u32; 2],
+    nr_size: [u32; 2],
     nr_format: DXGI_FORMAT,
     out_format: DXGI_FORMAT,
     /// Ping-pong textures for NR input/output (at rest in `NON_PIXEL_SHADER_RESOURCE`).
     nr_a: ID3D12Resource,
     nr_b: ID3D12Resource,
     /// Optional constant `ControlMask` (`R8G8B8A8_UNORM`, at rest in `NON_PIXEL_SHADER_RESOURCE`).
-    mask: ID3D12Resource,
+    mask: Option<ID3D12Resource>,
     /// Zeroed fallback guide textures (`64x64`) so `DLSSNR.Depth` and `DLSSNR.MVec`
     /// are never passed as `NULL` (menus, loading screens, or `depth=off`/`mvec=off`).
     zero_depth: ID3D12Resource,
     zero_mvec: ID3D12Resource,
     /// Double-buffered resolved outputs (at rest in `NON_PIXEL_SHADER_RESOURCE`).
     out_bare: [ID3D12Resource; 2],
-    out_hud: [ID3D12Resource; 2],
+    out_hud: Option<[ID3D12Resource; 2]>,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -394,18 +421,42 @@ fn make_zero_guide(format: DXGI_FORMAT) -> Option<ID3D12Resource> {
 }
 
 impl Surfaces {
-    fn new(size: [u32; 2], nr_format: DXGI_FORMAT, out_format: DXGI_FORMAT) -> Option<Self> {
+    fn new(
+        out_size: [u32; 2],
+        nr_size: [u32; 2],
+        nr_format: DXGI_FORMAT,
+        out_format: DXGI_FORMAT,
+        need_mask: bool,
+        need_hud: bool,
+    ) -> Option<Self> {
+        let mask = if need_mask {
+            Some(make_uav_texture(nr_size, DXGI_FORMAT_R8G8B8A8_UNORM)?)
+        } else {
+            None
+        };
+        let out_hud = if need_hud {
+            Some([
+                make_uav_texture(out_size, out_format)?,
+                make_uav_texture(out_size, out_format)?,
+            ])
+        } else {
+            None
+        };
         Some(Self {
-            size,
+            out_size,
+            nr_size,
             nr_format,
             out_format,
-            nr_a: make_uav_texture(size, nr_format)?,
-            nr_b: make_uav_texture(size, nr_format)?,
-            mask: make_uav_texture(size, DXGI_FORMAT_R8G8B8A8_UNORM)?,
+            nr_a: make_uav_texture(nr_size, nr_format)?,
+            nr_b: make_uav_texture(nr_size, nr_format)?,
+            mask,
             zero_depth: make_zero_guide(DXGI_FORMAT_R32_FLOAT)?,
             zero_mvec: make_zero_guide(DXGI_FORMAT_R16G16_FLOAT)?,
-            out_bare: [make_uav_texture(size, out_format)?, make_uav_texture(size, out_format)?],
-            out_hud: [make_uav_texture(size, out_format)?, make_uav_texture(size, out_format)?],
+            out_bare: [
+                make_uav_texture(out_size, out_format)?,
+                make_uav_texture(out_size, out_format)?,
+            ],
+            out_hud,
         })
     }
 }
@@ -601,29 +652,38 @@ pub(crate) fn apply(
     };
     let out_format = crate::host::swap_format(src_format).unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM);
     let build = applied_build;
+    let nr_size = config::Config::compute_nr_size(size, cfg.work_scale, is_legacy_310_8());
+    let need_mask = cfg.control_mask_rgb.is_some();
+    let need_hud = shown_with_hud.is_some();
 
     let mut retired: Vec<Box<dyn Any + Send>> = Vec::new();
-    let surfaces_ok = session
-        .surfaces
-        .as_ref()
-        .is_some_and(|s| s.size == size && s.nr_format == nr_format && s.out_format == out_format);
+    let surfaces_ok = session.surfaces.as_ref().is_some_and(|s| {
+        s.out_size == size
+            && s.nr_size == nr_size
+            && s.nr_format == nr_format
+            && s.out_format == out_format
+            && (!need_mask || s.mask.is_some())
+            && (!need_hud || s.out_hud.is_some())
+    });
     if !surfaces_ok {
         if let Some(old) = session.surfaces.take() {
             retired.push(Box::new(old));
         }
-        session.surfaces = Surfaces::new(size, nr_format, out_format).map(Arc::new);
+        session.surfaces = Surfaces::new(size, nr_size, nr_format, out_format, need_mask, need_hud).map(Arc::new);
     }
     let surfaces = session.surfaces.as_ref()?.clone();
+    HAS_SESSION_RESOURCES.store(true, Ordering::Relaxed);
+    ACTIVE_NR_SIZE.store(pack_size(nr_size), Ordering::Relaxed);
 
     let feature_ok = session
         .feature
         .as_ref()
-        .is_some_and(|f| f.size == size && f.build == build && f.rebuild_epoch == rebuild_epoch);
+        .is_some_and(|f| f.size == nr_size && f.build == build && f.rebuild_epoch == rebuild_epoch);
     if !feature_ok {
         if let Some(old) = session.feature.take() {
             retired.push(Box::new(old));
         }
-        match create_nr_feature(&runtime, list, size, &cfg, build, rebuild_epoch) {
+        match create_nr_feature(&runtime, list, nr_size, &cfg, build, rebuild_epoch) {
             Ok(feat) => {
                 session.feature = Some(Arc::new(feat));
                 // Creation commands must execute on the GPU before the first EvaluateFeature(18);
@@ -655,13 +715,13 @@ pub(crate) fn apply(
     let delta_uav = session.timer.as_ref().map(|t| t.delta_uav().clone());
 
     // PASS 0: prepare display-encoded SDR input into `surfaces.nr_a` (+ optional control mask).
-    let write_mask = cfg.control_mask_rgb.is_some();
+    let mask_tex = cfg.control_mask_rgb.and(surfaces.mask.as_ref());
     // SAFETY: open command list; resources start in `NON_PIXEL_SHADER_RESOURCE`.
     unsafe {
-        if write_mask {
+        if let Some(mask) = mask_tex {
             list.ResourceBarrier(&[
                 transition(&surfaces.nr_a, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(&surfaces.mask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(mask, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]);
         } else {
             list.ResourceBarrier(&[transition(
@@ -675,20 +735,21 @@ pub(crate) fn apply(
         &host.device,
         list,
         size,
+        nr_size,
         bare_in,
         src_format,
         &surfaces.nr_a,
         nr_format,
-        write_mask.then_some(&surfaces.mask),
+        mask_tex,
         cfg.control_mask_rgb,
         delta_uav.as_ref(),
     );
     // SAFETY: transition prepared input back to SRV for NGX evaluate.
     unsafe {
-        if write_mask {
+        if let Some(mask) = mask_tex {
             list.ResourceBarrier(&[
                 transition(&surfaces.nr_a, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition(&surfaces.mask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(mask, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             ]);
         } else {
             list.ResourceBarrier(&[transition(
@@ -732,8 +793,8 @@ pub(crate) fn apply(
             };
             map.set_resource(c"DLSSNR.Color", in_tex.as_raw());
             map.set_resource(c"DLSSNR.Output", out_tex.as_raw());
-            set_subrect(&map, "DLSSNR.Color", size);
-            set_subrect(&map, "DLSSNR.Output", size);
+            set_subrect(&map, "DLSSNR.Color", nr_size);
+            set_subrect(&map, "DLSSNR.Output", nr_size);
 
             // Depth input: always provide a valid non-null resource (fallback 64x64 zero depth).
             let (depth_res, depth_size, depth_inv) = match (cfg.depth_mode, guides) {
@@ -777,9 +838,9 @@ pub(crate) fn apply(
             set_subrect(&map, "DLSSNR.MVec", mvec_size);
 
             // Optional ControlMask (only set MaskBlendMode when a real mask is bound).
-            if write_mask {
-                map.set_resource(c"DLSSNR.ControlMask", surfaces.mask.as_raw());
-                set_subrect(&map, "DLSSNR.ControlMask", size);
+            if let Some(mask) = mask_tex {
+                map.set_resource(c"DLSSNR.ControlMask", mask.as_raw());
+                set_subrect(&map, "DLSSNR.ControlMask", nr_size);
                 map.set_u32(c"DLSSNR.MaskBlendMode", cfg.mask_blend as u32);
             } else {
                 map.set_resource(c"DLSSNR.ControlMask", std::ptr::null_mut());
@@ -787,8 +848,8 @@ pub(crate) fn apply(
 
             // Scalar controls (unsigned ints matching NGX 310.9.16 parameter types).
             map.set_u32(c"DLSSNR.Enabled", 1);
-            map.set_u32(c"DLSSNR.Width", size[0]);
-            map.set_u32(c"DLSSNR.Height", size[1]);
+            map.set_u32(c"DLSSNR.Width", nr_size[0]);
+            map.set_u32(c"DLSSNR.Height", nr_size[1]);
             map.set_u32(c"DLSSNR.Reset", u32::from(reset));
             set_model_tuning(&map, &cfg, pass_idx);
 
@@ -838,14 +899,16 @@ pub(crate) fn apply(
     // PASS 1: resolve NR output (+ optional single-plane HUD re-composite + split-screen A/B).
     let nr_result = if final_nr_in_b { &surfaces.nr_b } else { &surfaces.nr_a };
     let dst_bare = &surfaces.out_bare[out_slot];
-    let dst_hud = &surfaces.out_hud[out_slot];
+    let dst_hud = surfaces.out_hud.as_ref().map(|pair| &pair[out_slot]);
+    let hud_pair = shown_with_hud.zip(dst_hud);
+    let src_nr_in = (feature.handles.len() == 1 && nr_size != size).then_some(&surfaces.nr_a);
 
     // SAFETY: transition resolved output(s) to UAV, run resolve pass, restore to SRV.
     unsafe {
-        if shown_with_hud.is_some() {
+        if let Some((_, hud_out)) = hud_pair {
             list.ResourceBarrier(&[
                 transition(dst_bare, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                transition(dst_hud, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                transition(hud_out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
             ]);
         } else {
             list.ResourceBarrier(&[transition(
@@ -860,13 +923,15 @@ pub(crate) fn apply(
         &host.device,
         list,
         size,
+        nr_size,
         bare_in,
         src_format,
         nr_result,
+        src_nr_in,
         nr_format,
         dst_bare,
         out_format,
-        shown_with_hud.map(|src_hud| (src_hud, dst_hud)),
+        hud_pair,
         delta_uav.as_ref(),
         cfg.blend_mode as u32,
         cfg.mix_amount,
@@ -876,10 +941,10 @@ pub(crate) fn apply(
 
     // SAFETY: transition resolved output(s) back to SRV for caller (`dlssfg` or `host` present).
     unsafe {
-        if shown_with_hud.is_some() {
+        if let Some((_, hud_out)) = hud_pair {
             list.ResourceBarrier(&[
                 transition(dst_bare, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                transition(dst_hud, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                transition(hud_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
             ]);
         } else {
             list.ResourceBarrier(&[transition(
@@ -903,6 +968,7 @@ pub(crate) fn apply(
             eval_ms = timing::eval_ms().map(|v| format!("{v:.2}")).unwrap_or_else(|| "?".into()),
             total_ms = timing::total_ms().map(|v| format!("{v:.2}")).unwrap_or_else(|| "?".into()),
             delta_pct = timing::delta_pct().map(|v| format!("{v:.2}%")).unwrap_or_else(|| "?".into()),
+            nr_size = format_args!("{}x{}", nr_size[0], nr_size[1]),
             guides = guides.is_some(),
             depth_fmt,
             mvec_fmt,
@@ -919,15 +985,40 @@ pub(crate) fn apply(
     retired.push(Box::new((feature, surfaces.clone())));
     Some(Applied {
         bare: dst_bare.clone(),
-        with_hud: shown_with_hud.map(|_| dst_hud.clone()),
+        with_hud: hud_pair.map(|(_, hud_out)| hud_out.clone()),
         keep_alive: Box::new(retired),
     })
+}
+
+/// Releases cached NGX feature handles and D3D12 surfaces once DLSS 5 is disabled,
+/// returning a fence-retirable guard so in-flight GPU work finishes before drop.
+pub(crate) fn take_idle_resources() -> Option<Box<dyn Any + Send>> {
+    if active() || !HAS_SESSION_RESOURCES.load(Ordering::Relaxed) {
+        return None;
+    }
+    let mut guard = lock_session();
+    if config::enabled_fast() {
+        return None;
+    }
+    let session = guard.as_mut()?;
+    let feat = session.feature.take();
+    let surf = session.surfaces.take();
+    HAS_SESSION_RESOURCES.store(false, Ordering::Relaxed);
+    ACTIVE_NR_SIZE.store(0, Ordering::Relaxed);
+    timing::clear();
+    if feat.is_none() && surf.is_none() {
+        return None;
+    }
+    tracing::info!("dlssnr: releasing feature and surfaces after disable");
+    Some(Box::new((feat, surf)))
 }
 
 /// Drops resolution-dependent DLSS-NR feature handles and surfaces after the
 /// caller has drained `GRAPHICS` / `present_queue` before `ResizeBuffers`.
 pub(crate) fn before_resize() {
     let mut guard = lock_session();
+    HAS_SESSION_RESOURCES.store(false, Ordering::Relaxed);
+    ACTIVE_NR_SIZE.store(0, Ordering::Relaxed);
     if let Some(session) = guard.as_mut() {
         session.feature = None;
         session.surfaces = None;

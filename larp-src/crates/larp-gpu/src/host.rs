@@ -13745,13 +13745,16 @@ impl Host {
             } else {
                 crate::barriers::ACCESS_SHADER_RESOURCE
             };
-            let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
+            let (read, mut unread_shown) = crate::barriers::bracket(shown, reads);
+            let mut over_read = Vec::new();
+            let mut over_unread = Vec::new();
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
-                read.extend(there);
-                unread.extend(from);
+                over_read.extend(there);
+                over_unread.extend(from);
             }
             crate::barriers::record_textures(list, &read);
+            crate::barriers::record_textures(list, &over_read);
             let mut nr_source: Option<ID3D12Resource> = None;
             let mut nr_bare: Option<ID3D12Resource> = None;
             let mut nr_keep: Option<Box<dyn std::any::Any + Send>> = None;
@@ -13818,6 +13821,14 @@ impl Host {
                         D3D12_RESOURCE_STATE_COPY_SOURCE,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                     )]);
+                } else if nr_wanted {
+                    crate::barriers::record_textures(list, &unread_shown);
+                    unread_shown.clear();
+                    let (copy_read, copy_unread) =
+                        crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+                    crate::barriers::record_textures(list, &copy_read);
+                    list.CopyResource(&back, texture);
+                    crate::barriers::record_textures(list, &copy_unread);
                 } else {
                     list.CopyResource(&back, texture);
                 }
@@ -13861,7 +13872,8 @@ impl Host {
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
-            crate::barriers::record_textures(list, &unread);
+            crate::barriers::record_textures(list, &unread_shown);
+            crate::barriers::record_textures(list, &over_unread);
             list.ResourceBarrier(&[transition(&back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)]);
             crate::cardzones::layer_close(list);
             copy.close();
@@ -13886,6 +13898,12 @@ impl Host {
                 && flown != 0
             {
                 p.retiring_nr.push((flown, keep));
+            }
+            if !nr_wanted
+                && let Some(idle) = crate::dlssnr::take_idle_resources()
+                && flown != 0
+            {
+                p.retiring_nr.push((flown, idle));
             }
             if let Some((buffer, footprint)) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);

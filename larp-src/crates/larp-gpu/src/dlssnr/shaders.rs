@@ -28,6 +28,7 @@ const PASSES: usize = 2;
 const FLAG_WRITE_MASK: u32 = 1;
 const FLAG_HAS_HUD_OVERLAY: u32 = 2;
 const FLAG_MEASURE_DELTA: u32 = 4;
+const FLAG_DETAIL_PRESERVE: u32 = 8;
 
 const SOURCE: &str = r#"
 Texture2D<float4> srcBare : register(t0);
@@ -51,8 +52,8 @@ cbuffer Params : register(b0) {
     float mask_r;
     float mask_g;
     float mask_b;
-    float pad0;
-    float pad1;
+    uint nr_width;
+    uint nr_height;
     float pad2;
     float pad3;
     float pad4;
@@ -67,16 +68,35 @@ float luma709(float3 c) {
     return dot(c, float3(0.2126, 0.7152, 0.0722));
 }
 
+float3 sample_bilinear(Texture2D<float4> tex, uint2 tex_size, float2 uv) {
+    float2 max_p = max(float2(tex_size) - 1.0, float2(0.0, 0.0));
+    float2 f = clamp(uv * float2(tex_size) - 0.5, float2(0.0, 0.0), max_p);
+    int2 p0 = int2(floor(f));
+    int2 p1 = min(p0 + int2(1, 1), int2(max_p));
+    float2 t = f - float2(p0);
+    float3 c00 = sanitize_sdr(tex.Load(int3(p0.x, p0.y, 0)).rgb);
+    float3 c10 = sanitize_sdr(tex.Load(int3(p1.x, p0.y, 0)).rgb);
+    float3 c01 = sanitize_sdr(tex.Load(int3(p0.x, p1.y, 0)).rgb);
+    float3 c11 = sanitize_sdr(tex.Load(int3(p1.x, p1.y, 0)).rgb);
+    return lerp(lerp(c00, c10, t.x), lerp(c01, c11, t.x), t.y);
+}
+
 #if PASS == 0
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x == 0u && id.y == 0u && (flags & 4u) != 0u) {
         deltaBuf.Store2(0u, uint2(0u, 0u));
     }
-    if (id.x >= width || id.y >= height) return;
+    if (id.x >= nr_width || id.y >= nr_height) return;
     int2 p = int2(id.xy);
-    float4 c = srcBare.Load(int3(p, 0));
-    dst0[p] = float4(sanitize_sdr(c.rgb), 1.0);
+    float3 rgb;
+    if (nr_width == width && nr_height == height) {
+        rgb = sanitize_sdr(srcBare.Load(int3(p, 0)).rgb);
+    } else {
+        float2 uv = (float2(p) + 0.5) / float2(nr_width, nr_height);
+        rgb = sample_bilinear(srcBare, uint2(width, height), uv);
+    }
+    dst0[p] = float4(rgb, 1.0);
     if ((flags & 1u) != 0u) {
         dst1[p] = float4(mask_r, mask_g, mask_b, 1.0);
     }
@@ -88,7 +108,19 @@ void main(uint3 id : SV_DispatchThreadID) {
     int2 p = int2(id.xy);
     float4 orig = srcBare.Load(int3(p, 0));
     float3 orig_rgb = sanitize_sdr(orig.rgb);
-    float3 nr_rgb = sanitize_sdr(srcNr.Load(int3(p, 0)).rgb);
+    float3 nr_rgb;
+    if (nr_width == width && nr_height == height) {
+        nr_rgb = sanitize_sdr(srcNr.Load(int3(p, 0)).rgb);
+    } else {
+        float2 uv = (float2(p) + 0.5) / float2(width, height);
+        float3 nr_low = sample_bilinear(srcNr, uint2(nr_width, nr_height), uv);
+        if ((flags & 8u) != 0u) {
+            float3 in_low = sample_bilinear(srcPad, uint2(nr_width, nr_height), uv);
+            nr_rgb = saturate(orig_rgb + (nr_low - in_low));
+        } else {
+            nr_rgb = nr_low;
+        }
+    }
 
     // Sparse 16x16 grid mean-absolute-difference meter (~0.002ms) proving whether
     // DLSS-NR actually modified pixels vs passthrough.
@@ -150,7 +182,9 @@ struct Constants {
     mask_r: f32,
     mask_g: f32,
     mask_b: f32,
-    pad: [f32; 6],
+    nr_width: u32,
+    nr_height: u32,
+    pad: [f32; 4],
 }
 const _: () = assert!(size_of::<Constants>() == CONSTANTS as usize * 4);
 
@@ -356,7 +390,8 @@ impl Shared {
         &self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
-        size: [u32; 2],
+        out_size: [u32; 2],
+        nr_size: [u32; 2],
         src_bare: &ID3D12Resource,
         src_format: DXGI_FORMAT,
         dst_nr_in: &ID3D12Resource,
@@ -380,15 +415,17 @@ impl Shared {
             flags |= FLAG_MEASURE_DELTA;
         }
         let constants = Constants {
-            width: size[0],
-            height: size[1],
+            width: out_size[0],
+            height: out_size[1],
             flags,
             mask_r: rgb[0],
             mask_g: rgb[1],
             mask_b: rgb[2],
+            nr_width: nr_size[0],
+            nr_height: nr_size[1],
             ..Default::default()
         };
-        self.dispatch(list, PASS_PREP, gpu, &constants, size);
+        self.dispatch(list, PASS_PREP, gpu, &constants, nr_size);
     }
 
     /// Records `PASS 1`: composes `src_nr` against `src_bare` into
@@ -399,10 +436,12 @@ impl Shared {
         &self,
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
-        size: [u32; 2],
+        out_size: [u32; 2],
+        nr_size: [u32; 2],
         src_bare: &ID3D12Resource,
         src_format: DXGI_FORMAT,
         src_nr: &ID3D12Resource,
+        src_nr_in: Option<&ID3D12Resource>,
         nr_format: DXGI_FORMAT,
         dst_bare_out: &ID3D12Resource,
         out_format: DXGI_FORMAT,
@@ -424,26 +463,34 @@ impl Shared {
         } else {
             0
         };
+        if let Some(nr_in) = src_nr_in
+            && nr_size != out_size
+        {
+            self.write_srv(device, cpu, 3, nr_in, nr_format);
+            flags |= FLAG_DETAIL_PRESERVE;
+        }
         if let Some(buf) = delta_buf {
             self.write_raw_uav(device, cpu, 3, buf, 2);
             flags |= FLAG_MEASURE_DELTA;
         }
         let split_x = if compare_split > 0.005 {
-            compare_split.clamp(0.0, 1.0) * (size[0] as f32)
+            compare_split.clamp(0.0, 1.0) * (out_size[0] as f32)
         } else {
             0.0
         };
         let constants = Constants {
-            width: size[0],
-            height: size[1],
+            width: out_size[0],
+            height: out_size[1],
             blend_mode,
             flags,
             mix_amount,
             split_x,
             hud_delta_gain,
+            nr_width: nr_size[0],
+            nr_height: nr_size[1],
             ..Default::default()
         };
-        self.dispatch(list, PASS_RESOLVE, gpu, &constants, size);
+        self.dispatch(list, PASS_RESOLVE, gpu, &constants, out_size);
     }
 
     fn dispatch(

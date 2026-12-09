@@ -269,6 +269,7 @@ pub struct Config {
     pub mask_blend: MaskBlend,
     pub passes: u32,
     pub color_format: ColorFormat,
+    pub work_scale: f32,
     pub blend_mode: BlendMode,
     pub mix_amount: f32,
     pub depth_mode: DepthMode,
@@ -295,7 +296,8 @@ impl Default for Config {
             skin_structure: 0.5,
             mask_blend: MaskBlend::Min,
             passes: 1,
-            color_format: ColorFormat::Fp16,
+            color_format: ColorFormat::Rgba8,
+            work_scale: 0.0,
             blend_mode: BlendMode::Direct,
             mix_amount: 1.0,
             depth_mode: DepthMode::Engine,
@@ -325,6 +327,7 @@ pub(crate) struct BuildKey {
     pub skin_structure_q: i16,
     pub passes: u32,
     pub color_format: ColorFormat,
+    pub work_scale_q: u16,
 }
 
 fn quantize_u16(v: f32) -> u16 {
@@ -351,7 +354,39 @@ impl Config {
             skin_structure_q: quantize_skin(self.skin_structure),
             passes: self.passes.clamp(1, 2),
             color_format: self.color_format,
+            work_scale_q: quantize_u16(self.work_scale),
         }
+    }
+
+    /// Computes internal DLSS-NR working resolution aligned to 8 pixels.
+    ///
+    /// Legacy `310.8` runtimes lack `310.9.16`'s lightweight Preset B weights and
+    /// ignore `DLSSNR.ScalingRatio`, so `work_scale = auto` (`0.0`) automatically
+    /// steps down 1440p (`0.65x` -> `1664x936`) and 4K (`0.50x` -> `1920x1080`)
+    /// to avoid severe frame-time and VRAM bottlenecks.
+    pub(crate) fn compute_nr_size(out_size: [u32; 2], work_scale: f32, is_legacy_310_8: bool) -> [u32; 2] {
+        let scale = if work_scale > 0.0 {
+            work_scale.clamp(0.50, 1.0)
+        } else if is_legacy_310_8 {
+            if out_size[1] >= 2160 {
+                0.50
+            } else if out_size[1] >= 1440 {
+                0.65
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        if scale >= 0.995 {
+            return out_size;
+        }
+        let align8 = |dim: u32| -> u32 {
+            let scaled = (dim as f32 * scale).round() as u32;
+            let aligned = ((scaled + 4) / 8) * 8;
+            aligned.clamp(64.min(dim), dim.max(1))
+        };
+        [align8(out_size[0]), align8(out_size[1])]
     }
 
     /// True if any evaluate-time NGX input changed (meaning we should pulse
@@ -418,6 +453,9 @@ impl Config {
         if let Some(v) = get("LARP_DLSS_NR_FORMAT").and_then(|s| ColorFormat::parse(&s)) {
             self.color_format = v;
         }
+        if let Some(v) = get("LARP_DLSS_NR_WORK_SCALE").and_then(|s| parse_work_scale(&s)) {
+            self.work_scale = v;
+        }
         if let Some(v) = get("LARP_DLSS_NR_BLEND").and_then(|s| BlendMode::parse(&s)) {
             self.blend_mode = v;
         }
@@ -471,6 +509,7 @@ impl Config {
                 "mask_blend" => if let Some(m) = MaskBlend::parse(val) { self.mask_blend = m; },
                 "passes" => if let Some(n) = val.parse::<u32>().ok() { self.passes = n.clamp(1, 2); },
                 "color_format" => if let Some(f) = ColorFormat::parse(val) { self.color_format = f; },
+                "work_scale" => if let Some(s) = parse_work_scale(val) { self.work_scale = s; },
                 "blend_mode" => if let Some(m) = BlendMode::parse(val) { self.blend_mode = m; },
                 "mix_amount" => if let Some(f) = parse_unit(val) { self.mix_amount = f; },
                 "depth_mode" => if let Some(m) = DepthMode::parse(val) { self.depth_mode = m; },
@@ -537,6 +576,14 @@ fn parse_skin(s: &str) -> Option<f32> {
     Some(if v < 0.0 { -1.0 } else { v.clamp(0.0, 2.0) })
 }
 
+fn parse_work_scale(s: &str) -> Option<f32> {
+    let trimmed = s.trim();
+    if trimmed.eq_ignore_ascii_case("auto") || trimmed.eq_ignore_ascii_case("default") || trimmed == "0" {
+        return Some(0.0);
+    }
+    parse_unit(trimmed).map(|v| if v <= 0.0 { 0.0 } else { v.clamp(0.50, 1.0) })
+}
+
 fn parse_rgb(s: &str) -> Option<[f32; 3]> {
     let parts: Vec<f32> = s.split(',').filter_map(parse_unit).collect();
     if parts.len() == 3 {
@@ -562,7 +609,8 @@ pub(crate) const INI_TEMPLATE: &str = "\
 # Model & Quality (create-time; debounced 250ms rebuild)
 # preset = B                 # B (fast 310.9.16 lightweight) | A (main) | default
 # passes = 1                 # 1 | 2
-# color_format = fp16        # fp16 | rgba8
+# color_format = rgba8       # rgba8 | fp16
+# work_scale = auto          # auto (0.65 @ 1440p / 0.50 @ 4K on 310.8) | 0.50..1.00
 
 # Appearance (live per-frame; pulses 1-frame reset on change)
 # style = default            # default | natural | cinematic
@@ -774,6 +822,8 @@ mod tests {
         assert!(cfg.enabled);
         assert_eq!(cfg.preset, Preset::A);
         assert_eq!(cfg.style, Style::Cinematic);
+        assert_eq!(cfg.color_format, ColorFormat::Rgba8);
+        assert_eq!(cfg.work_scale, 0.0);
         assert!((cfg.intensity - 0.8).abs() < 1e-6);
         assert!((cfg.skin_structure - (-1.0)).abs() < 1e-6);
         assert_eq!(cfg.passes, 2);
@@ -799,6 +849,7 @@ mod tests {
             mvec_scale_x = -1.0
             mvec_scale_y = 2.0
             hud_delta_gain = 48
+            work_scale = 0.75
             control_mask_rgb = 1.0, 0.5, 0.25
             force_rebuild = 1
             force_reset = true
@@ -808,6 +859,7 @@ mod tests {
         assert!(reset);
         assert_eq!(cfg.preset, Preset::B);
         assert_eq!(cfg.style, Style::Natural);
+        assert!((cfg.work_scale - 0.75).abs() < 1e-6);
         assert!((cfg.intensity - 0.65).abs() < 1e-6);
         assert!((cfg.local_tone - 0.45).abs() < 1e-6);
         assert!((cfg.local_structure - 0.85).abs() < 1e-6);
@@ -852,5 +904,15 @@ mod tests {
         assert_eq!(s.applied_build.preset, Preset::A);
         assert_eq!(s.applied_build.passes, 2);
         assert_eq!(s.applied_build.intensity_q, 1250);
+    }
+
+    #[test]
+    fn compute_nr_size_handles_auto_legacy_and_explicit_scales() {
+        assert_eq!(Config::compute_nr_size([2560, 1440], 0.0, true), [1664, 936]);
+        assert_eq!(Config::compute_nr_size([3840, 2160], 0.0, true), [1920, 1080]);
+        assert_eq!(Config::compute_nr_size([1920, 1080], 0.0, true), [1920, 1080]);
+        assert_eq!(Config::compute_nr_size([2560, 1440], 0.0, false), [2560, 1440]);
+        assert_eq!(Config::compute_nr_size([2560, 1440], 0.75, false), [1920, 1080]);
+        assert_eq!(Config::compute_nr_size([2560, 1440], 1.0, true), [2560, 1440]);
     }
 }
